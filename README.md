@@ -2,6 +2,8 @@
 
 An endless maze of yellow hallways and rooms, with dead lamps, flickering lamps and the occasional power failure. Everything is drawn by one WGSL shader. The whole project is a single HTML file with no libraries, no textures and no build step.
 
+**[Play it in your browser](https://solutionengine.github.io/backrooms-raymarcher/)**
+
 ![A long corridor lit by a few ceiling lamps](images/corridor.jpg)
 
 | | |
@@ -12,7 +14,7 @@ An endless maze of yellow hallways and rooms, with dead lamps, flickering lamps 
 
 ## Run it
 
-Download [`index.html`](index.html) and open it in a browser with WebGPU, such as a current version of Chrome or Edge. It needs no server.
+[Play it online](https://solutionengine.github.io/backrooms-raymarcher/), or download [`index.html`](index.html) and open the file; it needs no server. Either way you need a browser with WebGPU, such as a current version of Chrome or Edge.
 
 | Key | Action |
 |---|---|
@@ -53,3 +55,7 @@ CHROME=/path/to/chrome node tests/controls.mjs   # keys, mouse, sound, window si
 - Distance functions, operators and soft shadows follow the articles by [Inigo Quilez](https://iquilezles.org/articles/).
 - The hash is PCG3D from Mark Jarzynski and Marc Olano, [Hash Functions for GPU Rendering](https://jcgt.org/published/0009/03/02/), JCGT 2020.
 - The setting is the Backrooms, an internet legend that began on 4chan in 2019.
+
+## License
+
+[MIT](LICENSE)
