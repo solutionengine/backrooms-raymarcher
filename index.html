@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Backrooms</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; overflow: hidden; background: #050402; }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+
+  body:has(#intro:not([hidden])) canvas { filter: brightness(0.5); }
+
+  #intro, #failure {
+    position: fixed; inset: auto auto 0 0; padding: clamp(20px, 5vw, 56px);
+    max-width: 34rem; max-height: 100%; overflow: auto; color: #e9dfae; font: 16px/1.55 "Courier New", ui-monospace, monospace;
+    text-shadow: 0 0 2px #000, 0 1px 10px #000;
+  }
+  h1 { font-size: clamp(26px, 5vw, 42px); line-height: 1.1; font-weight: 400; margin-bottom: 18px; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 20px; margin-bottom: 18px; }
+  dt { color: #fff6c9; }
+  p { margin-bottom: 18px; }
+  button {
+    font: inherit; color: #14110a; background: #e6d67c; border: 0; padding: 10px 26px; cursor: pointer;
+    text-shadow: none;
+  }
+  button:hover { background: #fff0a0; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+  pre { white-space: pre-wrap; font: inherit; font-size: 13px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<section id="intro">
+  <h1>The Backrooms</h1>
+  <dl>
+    <dt>W A S D</dt><dd>walk</dd>
+    <dt>Shift</dt><dd>run</dd>
+    <dt>Mouse</dt><dd>look around</dd>
+    <dt>F</dt><dd>steady the lights</dd>
+    <dt>M</dt><dd>mute the hum</dd>
+    <dt>Esc</dt><dd>stop</dd>
+  </dl>
+  <p>Contains flickering light and a low electrical hum.</p>
+  <button id="enter" type="button">Enter</button>
+</section>
+
+<section id="failure" role="alert" hidden>
+  <h1>The scene cannot be drawn</h1>
+  <pre id="reason"></pre>
+</section>
+
+<!-- ======================================================================
+     SHADER (WGSL)
+     Units are meters. Y is up. The floor is at y = 0.
+     ====================================================================== -->
+<script type="text/wgsl" id="shader">
+
+// ---------------------------------------------------------------- 1. INPUTS
+
+struct Frame {
+  resolution: vec2f,
+  time: f32,       // seconds
+  dt: f32,         // seconds since the previous frame
+  look: vec2f,     // yaw, pitch
+  walk: vec2f,     // wanted velocity on XZ, meters per second
+  steady: f32,     // 1 = no flicker
+  bob: f32,        // 1 = the camera sways with each step
+}
+
+// The player's position is split into a whole cell number and an offset inside
+// that cell. A single float would lose precision far from the start, and the
+// walls would begin to shake. This way every place is as exact as the first.
+struct Player {
+  cell: vec2i,
+  pos: vec2f,      // offset inside the cell, 0..CELL on X and Z
+  walked: f32,     // meters walked, drives the head bob
+  light: f32,      // brightness of the lamp overhead, drives the hum
+}
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> player: Player;             // fragment stage
+@group(0) @binding(1) var<storage, read_write> playerState: Player;  // compute stage
+
+// Cell number of the local origin. Each entry point copies it from the player.
+var<private> origin: vec2i;
+
+const CELL = 4.0;          // size of one repeated cell
+const CEILING = 2.6;
+const WALL = 0.1;          // half the thickness of a wall
+const PILLAR = 0.3;        // half the width of a pillar
+const FAR = 60.0;
+const PI = 3.14159265;
+
+// Material numbers
+const NOTHING = 0u;
+const CARPET = 1u;
+const WALLPAPER = 2u;
+const CEILING_TILE = 3u;
+const TOY = 4u;
+
+// --------------------------------------------------- 2. RANDOMNESS AND NOISE
+
+// Integer hash (PCG3D, Jarzynski & Olano 2020). Integers give the same maze on
+// every GPU, which sine-based hashes do not.
+fn hash(seed: vec3i) -> vec3f {
+  var v = bitcast<vec3u>(seed) * 1664525u + 1013904223u;
+  v.x += v.y * v.z;  v.y += v.z * v.x;  v.z += v.x * v.y;
+  v ^= v >> vec3u(16u);
+  v.x += v.y * v.z;  v.y += v.z * v.x;  v.z += v.x * v.y;
+  return vec3f(v >> vec3u(8u)) / 16777216.0;
+}
+
+// Smooth value noise. `anchor` is the cell number that p is measured from, so
+// the pattern stays put when the local origin moves. CELL * freq must be whole.
+fn noise(p: vec2f, freq: f32, anchor: vec2i) -> f32 {
+  let i = floor(p * freq);
+  let f = p * freq - i;
+  let s = f * f * (3.0 - 2.0 * f);
+  let c = vec2i(i) + anchor * i32(CELL * freq);
+  let a = hash(vec3i(c, 1)).x;
+  let b = hash(vec3i(c + vec2i(1, 0), 1)).x;
+  let d = hash(vec3i(c + vec2i(0, 1), 1)).x;
+  let e = hash(vec3i(c + vec2i(1, 1), 1)).x;
+  return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
+}
+
+// ------------------------------------ 3. SDF PRIMITIVES (after Inigo Quilez)
+
+fn sdSphere(p: vec3f, radius: f32) -> f32 {
+  return length(p) - radius;
+}
+
+fn sdBox(p: vec3f, halfSize: vec3f) -> f32 {
+  let q = abs(p) - halfSize;
+  return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+// Lies flat: the ring runs around the Y axis.
+fn sdTorus(p: vec3f, ringRadius: f32, tubeRadius: f32) -> f32 {
+  return length(vec2f(length(p.xz) - ringRadius, p.y)) - tubeRadius;
+}
+
+// ---------------------------------------------------- 4. COMBINING OPERATORS
+
+fn opUnion(a: f32, b: f32) -> f32 {
+  return min(a, b);
+}
+
+fn opSubtract(a: f32, b: f32) -> f32 {   // a with b cut out of it
+  return max(a, -b);
+}
+
+// Quadratic smooth minimum. k is the width of the blend in meters.
+fn opSmoothUnion(a: f32, b: f32, k: f32) -> f32 {
+  let h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+
+// --------------------------------------------- 5. THE MAZE: WALLS AND PILLARS
+
+// A wall is one cell long and has one hole in it, which may be a doorway.
+struct Wall {
+  exists: bool,
+  hole: vec3f,     // center along the wall, half width, height
+}
+
+// The hash of a corner decides which walls start there: one running along +X
+// (axis 0) and one along +Z (axis 1).
+fn wallAt(corner: vec2i, axis: i32) -> Wall {
+  // Blocks of 4 x 4 cells share a character: corridors, rooms or open floor.
+  let block = hash(vec3i(corner >> vec2u(2u), 7));
+  var chance = 0.22;                                    // open floor
+  if (block.x < 0.45) {                                 // corridors
+    let along = (axis == 0) == (block.y < 0.5);
+    chance = select(0.12, 0.95, along);
+  } else if (block.x < 0.8) {                           // rooms
+    chance = 0.75;
+  }
+
+  let h = hash(vec3i(corner, axis));
+  var hole = vec3f(0.0, -1.0, 0.0);                     // solid: a negative width cuts nothing
+  if (h.y > 0.75) {                                     // half of the wall is missing
+    hole = vec3f(select(-1.0, 1.0, h.z < 0.5), 1.0, CEILING * 2.0);
+  } else if (h.y > 0.4) {                               // doorway with a lintel
+    hole = vec3f((h.z - 0.5) * 2.2, 0.5, 2.1);
+  }
+  return Wall(h.x < chance, hole);
+}
+
+// p is measured from the corner where the wall starts. The wall runs along +X.
+fn sdWall(p: vec3f, wall: Wall) -> f32 {
+  if (!wall.exists) { return FAR; }
+  let q = p - vec3f(CELL * 0.5, 0.0, 0.0);
+  let slab = sdBox(q, vec3f(CELL * 0.5 + WALL, CEILING * 2.0, WALL));
+  // The hole is far deeper than the wall. A shallow one would report small
+  // distances inside the doorway and put a false shadow there.
+  let hole = sdBox(q - vec3f(wall.hole.x, 0.0, 0.0), vec3f(wall.hole.yz, 1.5));
+  return opSubtract(slab, hole);
+}
+
+// The walls around one corner. Most samples along a ray ask about the same
+// corner as the sample before, so the last answer is kept instead of hashed again.
+struct Corner {
+  known: bool,
+  id: vec2i,
+  east: Wall, north: Wall, west: Wall, south: Wall,
+  pillar: bool,
+}
+var<private> corner: Corner;
+
+// DOMAIN REPETITION, part 1. Space is folded around the nearest cell CORNER,
+// because walls meet at corners: the four walls touching that corner are the
+// only ones that can be close.
+fn sdMaze(p: vec3f) -> f32 {
+  let nearest = round(p.xz / CELL);
+  let id = origin + vec2i(nearest);
+  if (!corner.known || any(corner.id != id)) {
+    corner = Corner(true, id,
+      wallAt(id, 0), wallAt(id, 1), wallAt(id - vec2i(1, 0), 0), wallAt(id - vec2i(0, 1), 1),
+      hash(vec3i(id, 3)).x < 0.16);
+  }
+
+  let q = vec3f(p.x - nearest.x * CELL, p.y, p.z - nearest.y * CELL);
+  var d = sdWall(q, corner.east);
+  d = opUnion(d, sdWall(q + vec3f(CELL, 0.0, 0.0), corner.west));
+  // Swapping X and Z turns the other two walls to run along X as well.
+  d = opUnion(d, sdWall(q.zyx, corner.north));
+  d = opUnion(d, sdWall(q.zyx + vec3f(CELL, 0.0, 0.0), corner.south));
+  if (corner.pillar) {
+    d = opUnion(d, sdBox(q, vec3f(PILLAR, CEILING * 2.0, PILLAR)));
+  }
+  return d;
+}
+
+// ---------------------------------------------- 6. THE FLOOR AND WHAT IS ON IT
+
+// The object in one cell, remembered in the same way.
+struct Object {
+  known: bool,
+  id: vec2i,
+  kind: f32,
+  place: vec2f,    // position inside the cell
+  turn: vec2f,     // cosine and sine of its rotation
+}
+var<private> object: Object;
+
+// DOMAIN REPETITION, part 2. Here space is folded around the cell, and each
+// cell may hold one object that somebody left behind. The smooth minimum makes
+// the carpet creep up around it.
+fn sdFloor(p: vec3f) -> f32 {
+  let cell = floor(p.xz / CELL);
+  let id = origin + vec2i(cell);
+  if (!object.known || any(object.id != id)) {
+    let h = hash(vec3i(id, 5));
+    object = Object(true, id, hash(vec3i(id, 4)).x,
+      (h.xy * 0.25 + 0.375) * CELL, vec2f(cos(h.z * PI), sin(h.z * PI)));
+  }
+  if (object.kind > 0.27) { return p.y; }               // most cells are empty
+
+  let r = p.xz - cell * CELL - object.place;
+  let q = vec3f(object.turn.x * r.x - object.turn.y * r.y, p.y, object.turn.y * r.x + object.turn.x * r.y);
+
+  var d: f32;
+  if (object.kind < 0.10) {                             // ball
+    d = sdSphere(q - vec3f(0.0, 0.3, 0.0), 0.38);
+  } else if (object.kind < 0.18) {                      // ring, standing on edge
+    d = sdTorus((q - vec3f(0.0, 0.42, 0.0)).xzy, 0.4, 0.12);
+  } else {                                              // block with a ball on it
+    d = opUnion(
+      sdBox(q - vec3f(0.0, 0.28, 0.0), vec3f(0.3)),
+      sdSphere(q - vec3f(0.08, 0.76, -0.05), 0.19));
+  }
+  return opSmoothUnion(p.y, d, 0.3);
+}
+
+// ------------------------------------------------------- 7. THE WHOLE SCENE
+
+struct Hit {
+  d: f32,          // distance to the nearest surface, or along a ray
+  id: u32,         // material number
+}
+
+// Everything that can cast a shadow. The ceiling is left out on purpose: all
+// light in here comes from up there.
+fn sdBelowCeiling(p: vec3f) -> f32 {
+  return opUnion(sdFloor(p), sdMaze(p));
+}
+
+// Position relative to the lamp in the middle of the cell that p is in.
+fn fromLamp(p: vec3f) -> vec3f {
+  let center = (floor(p.xz / CELL) + 0.5) * CELL;
+  return p - vec3f(center.x, CEILING, center.y);
+}
+
+fn map(p: vec3f) -> Hit {
+  let ground = sdFloor(p);
+  let maze = sdMaze(p);
+  // Each lamp sits in a shallow recess cut out of the ceiling.
+  let ceiling = opSubtract(CEILING - p.y, sdBox(fromLamp(p), vec3f(0.5, 0.06, 0.25)));
+
+  // Whatever is raised above the floor is an object, not carpet.
+  var hit = Hit(ground, select(CARPET, TOY, p.y > 0.09));
+  if (maze < hit.d) { hit = Hit(maze, WALLPAPER); }
+  if (ceiling < hit.d) { hit = Hit(ceiling, CEILING_TILE); }
+  return hit;
+}
+
+// ---------------------------------------------------------- 8. RAY MARCHING
+
+// map() only knows the contents of the cell it is in. This is how far a ray may
+// go before the contents of the next cell could matter. The low ceiling already
+// keeps most steps short; raise CEILING and objects break up without this limit.
+fn cellLimit(p: vec3f) -> f32 {
+  let q = abs(p.xz - round(p.xz / CELL) * CELL);        // distance to the cell borders
+  let nextObject = min(q.x, q.y) + 0.65;
+  let nextWall = CELL - max(q.x, q.y) - PILLAR;
+  return min(nextObject, nextWall);
+}
+
+fn raymarch(ro: vec3f, rd: vec3f) -> Hit {
+  var t = 0.0;
+  for (var i = 0; i < 180 && t < FAR; i++) {
+    let p = ro + rd * t;
+    let hit = map(p);
+    if (hit.d < 0.0004 + 0.0003 * t) { return Hit(t, hit.id); }
+    t += min(hit.d, cellLimit(p));
+  }
+  return Hit(FAR, NOTHING);
+}
+
+// Surface normal: the direction in which the distance grows fastest. The offset
+// stays well below one pixel, or inner corners would show a bright seam.
+fn normalAt(p: vec3f, t: f32) -> vec3f {
+  let e = vec2f(1.0, -1.0) * (0.0003 + 0.0001 * t);
+  return normalize(
+    e.xyy * map(p + e.xyy).d + e.yyx * map(p + e.yyx).d +
+    e.yxy * map(p + e.yxy).d + e.xxx * map(p + e.xxx).d);
+}
+
+// ------------------------------------------ 9. SOFT SHADOWS AND OCCLUSION
+
+// March toward the light and remember the narrowest miss, k * h / t. A near miss
+// close to the surface darkens it, which gives a soft edge. Larger k = sharper.
+fn softShadow(p: vec3f, toLight: vec3f, distance: f32, k: f32) -> f32 {
+  var light = 1.0;
+  var t = 0.02;
+  for (var i = 0; i < 48 && t < distance; i++) {
+    let h = sdBelowCeiling(p + toLight * t);
+    if (h < 0.001) { return 0.0; }
+    light = min(light, k * h / t);
+    t += clamp(h, 0.02, 0.6);                           // 0.6 is within cellLimit()
+  }
+  return light;
+}
+
+// Step away from the surface. If the scene is closer than the step taken,
+// something nearby is blocking the ambient light.
+fn ambientOcclusion(p: vec3f, n: vec3f) -> f32 {
+  var blocked = 0.0;
+  var weight = 1.0;
+  for (var i = 1; i <= 5; i++) {
+    let h = 0.11 * f32(i);
+    blocked += (h - map(p + n * h).d) * weight;
+    weight *= 0.7;
+  }
+  return clamp(1.0 - 1.1 * blocked, 0.0, 1.0);
+}
+
+// ------------------------------------------------------------ 10. MATERIALS
+
+struct Material {
+  albedo: vec3f,
+  gloss: f32,      // strength of the highlight
+  shininess: f32,  // tightness of the highlight
+  glow: f32,       // light given off by the surface itself
+}
+
+fn lampPower(cell: vec2i) -> f32 {
+  let h = hash(vec3i(cell, 11));
+  if (h.x < 0.50) { return 0.0; }                       // dead for years
+  if (frame.steady > 0.5) { return 1.0; }
+
+  // Now and then the power fails, and a band of darkness rolls through the
+  // building. The lamps go out one after another at about walking speed.
+  let place = f32((cell.x * 5 + cell.y * 3) & 255) / 256.0;
+  let failure = fract(place + frame.time / 75.0 + 0.55);
+  if (failure < 0.10) { return 0.0; }
+
+  // Random numbers that change 10 times a second and about every 2 seconds.
+  let tick = hash(vec3i(cell, 100 + i32(frame.time * 10.0))).x;
+  let spell = hash(vec3i(cell, -100 - i32(frame.time * 0.5 + h.y * 9.0))).x;
+  let restart = failure < 0.115;                        // stutter back to life
+  let faulty = h.x > 0.74 && spell < 0.55;
+  if (restart || faulty) { return select(0.04, 1.0, tick > 0.55); }
+  if (h.x > 0.94) { return 0.04; }                      // barely alive between spells
+  return 0.96 + 0.04 * sin(frame.time * 40.0 + h.y * 6.0);
+}
+
+fn wallpaper(p: vec3f, n: vec3f, fade: f32) -> Material {
+  let alongZ = abs(n.x) > 0.5;
+  let uv = vec2f(select(p.x, p.z, alongZ), p.y);
+  let anchor = vec2i(select(origin.x, origin.y, alongZ), 0);
+  if (p.y < 0.1) {                                      // baseboard
+    let groove = 1.0 - 0.6 * fade * smoothstep(0.085, 0.095, p.y);
+    return Material(vec3f(0.36, 0.29, 0.14) * groove, 0.25, 30.0, 0.0);
+  }
+  // Pale vertical bands with a column of small chevrons in between.
+  let band = smoothstep(0.30, 0.34, abs(fract(uv.x * 4.0) - 0.5));
+  let column = abs(fract(uv.x * 4.0) - 0.5);
+  let chevron = smoothstep(0.62, 0.72, fract(uv.y * 9.0 + column * 2.2)) * (1.0 - band);
+  let stain = noise(uv, 0.5, anchor) * 0.6 + noise(uv, 2.0, anchor) * 0.4;
+  let damp = smoothstep(0.5, 0.85, stain + 0.25 * (1.0 - smoothstep(0.0, 0.7, p.y)));
+
+  var albedo = vec3f(0.60, 0.49, 0.19);
+  albedo *= 1.0 + fade * (0.14 * band - 0.24 * chevron);
+  albedo *= mix(vec3f(1.0), vec3f(0.52, 0.45, 0.34), damp);
+  return Material(albedo, 0.06, 12.0, 0.0);
+}
+
+fn carpet(p: vec3f, fade: f32) -> Material {
+  let pile = mix(0.5, noise(p.xz, 48.0, origin), fade);
+  let patches = noise(p.xz, 0.5, origin) * 0.65 + noise(p.xz, 2.0, origin) * 0.35;
+  let wet = smoothstep(0.52, 0.72, patches);            // wet carpet is darker and shines
+  let albedo = vec3f(0.34, 0.26, 0.11) * (0.6 + 0.8 * pile) * mix(1.0, 0.42, wet);
+  return Material(albedo, mix(0.02, 0.35, wet) * (0.4 + 1.2 * pile), 36.0, 0.0);
+}
+
+fn ceilingTile(p: vec3f, fade: f32) -> Material {
+  if (p.y > CEILING + 0.03) {                           // inside the recess: the lamp
+    let cell = origin + vec2i(floor(p.xz / CELL));
+    return Material(vec3f(0.30, 0.29, 0.24), 0.3, 40.0, lampPower(cell));
+  }
+  let grid = abs(fract(p.xz * 2.0) - 0.5);              // tiles of 0.5 m
+  let seam = smoothstep(0.475, 0.49, max(grid.x, grid.y)) * fade;
+  let speckle = mix(0.5, noise(p.xz, 32.0, origin), fade);
+  let stain = smoothstep(0.62, 0.8, noise(p.xz, 1.0, origin));
+  var albedo = vec3f(0.56, 0.52, 0.36) * (0.85 + 0.3 * speckle) * (1.0 - 0.55 * seam);
+  albedo *= mix(vec3f(1.0), vec3f(0.55, 0.42, 0.24), stain);
+  return Material(albedo, 0.02, 8.0, 0.0);
+}
+
+fn toy(p: vec3f) -> Material {
+  let cell = origin + vec2i(floor(p.xz / CELL));
+  let pick = hash(vec3i(cell, 6)).x;
+  var albedo = vec3f(0.42, 0.045, 0.03);                // red
+  if (pick > 0.4) { albedo = vec3f(0.03, 0.10, 0.24); } // blue
+  if (pick > 0.7) { albedo = vec3f(0.42, 0.38, 0.30); } // bone white
+  return Material(albedo, 0.45, 48.0, 0.0);
+}
+
+fn materialAt(id: u32, p: vec3f, n: vec3f, t: f32) -> Material {
+  let fade = 1.0 / (1.0 + 0.02 * t * t);                // fine detail would shimmer far away
+  switch (id) {
+    case WALLPAPER: { return wallpaper(p, n, fade); }
+    case CEILING_TILE: { return ceilingTile(p, fade); }
+    case TOY: { return toy(p); }
+    default: { return carpet(p, fade); }
+  }
+}
+
+// ------------------------------------------------------------- 11. LIGHTING
+
+// The one directional light. It falls at a slant as if the ceiling were not
+// there. It is dim and has no visible source, and it keeps the dead rooms from
+// going fully black.
+const KEY_DIRECTION = vec3f(0.48, 0.72, 0.50);          // toward the light
+const KEY_COLOR = vec3f(0.050, 0.053, 0.041);
+const AMBIENT = vec3f(0.007, 0.007, 0.005);
+const LAMP_COLOR = vec3f(3.0, 2.55, 1.45);
+const LAMP_REACH = 6.0;    // the 3 x 3 nearest lamps cover this radius without a seam
+
+// Diffuse (Lambert) plus specular (Blinn-Phong).
+fn reflected(m: Material, n: vec3f, toLight: vec3f, toEye: vec3f) -> vec3f {
+  let facing = max(dot(n, toLight), 0.0);
+  let halfway = normalize(toLight + toEye);
+  let highlight = m.gloss * pow(max(dot(n, halfway), 0.0), m.shininess);
+  return (m.albedo + highlight) * facing;
+}
+
+fn shade(p: vec3f, n: vec3f, toEye: vec3f, m: Material) -> vec3f {
+  let start = p + n * 0.012;                            // clear of the surface itself
+  let open = ambientOcclusion(p, n);
+
+  // Directional light
+  let key = normalize(KEY_DIRECTION);
+  var color = m.albedo * AMBIENT;
+  if (dot(n, key) > 0.0) {
+    let shadow = softShadow(start, key, (CEILING - p.y) / key.y, 9.0);
+    color += reflected(m, n, key, toEye) * KEY_COLOR * shadow;
+  }
+
+  // Ceiling lamps: this cell and its eight neighbors
+  let here = floor(p.xz / CELL);
+  for (var i = 0; i < 9; i++) {
+    let id = here + vec2f(f32(i % 3) - 1.0, f32(i / 3) - 1.0);
+    let center = (id + 0.5) * CELL;
+    let toLamp = vec3f(center.x, CEILING - 0.02, center.y) - start;
+    let reach = max(1.0 - dot(toLamp.xz, toLamp.xz) / (LAMP_REACH * LAMP_REACH), 0.0);
+    if (reach <= 0.0) { continue; }
+    let power = lampPower(origin + vec2i(id));
+    if (power <= 0.0) { continue; }
+
+    let distance = length(toLamp);
+    let l = toLamp / distance;
+    let falloff = power * reach * reach / (0.6 + distance * distance);
+    if (falloff < 0.0015) { continue; }                 // too faint to see
+    // Light bounced off the room, so that ceilings and corners are not black.
+    let bounce = m.albedo * 0.16 * open;
+    // The lamp shines down, not sideways.
+    let beam = 0.25 + 0.75 * max(l.y, 0.0);
+    let shadow = softShadow(start, l, distance - 0.05, 11.0);
+    color += (reflected(m, n, l, toEye) * beam + bounce) * LAMP_COLOR * falloff * shadow;
+  }
+
+  return color * (0.25 + 0.75 * open) + LAMP_COLOR * m.glow * 0.9;
+}
+
+// The damp air glows around every working lamp. The glow ends 2 m from the lamp,
+// where the cell ends and the walls stand, so it never shines through a wall.
+fn hazeAlong(ro: vec3f, rd: vec3f, distance: f32, jitter: f32) -> vec3f {
+  let samples = 48;                                     // 0.5 m apart, or the glow turns grainy
+  let stride = min(distance, 24.0) / f32(samples);
+  var glow = 0.0;
+  for (var i = 0; i < samples; i++) {
+    let p = ro + rd * stride * (f32(i) + jitter);
+    let q = fromLamp(p);
+    let density = pow(max(1.0 - dot(q, q) / (CELL * CELL * 0.25), 0.0), 7.0);
+    if (density > 0.01) {
+      glow += density * lampPower(origin + vec2i(floor(p.xz / CELL))) * stride;
+    }
+  }
+  return LAMP_COLOR * glow * 0.04;
+}
+
+// ------------------------------------------------ 12. WALKING (compute stage)
+
+// The distance field that draws the walls also stops the player, so what you
+// see and what you bump into can never disagree.
+const BODY = 0.32;         // radius of the player
+
+fn atKnee(pos: vec2f) -> f32 {
+  return sdBelowCeiling(vec3f(pos.x, 0.45, pos.y));
+}
+
+@compute @workgroup_size(1)
+fn walk() {
+  origin = playerState.cell;
+  let before = playerState.pos;
+  var pos = before + frame.walk * frame.dt;
+
+  // Push the player out of whatever they walked into. This leaves the motion
+  // along the wall, so they slide instead of sticking.
+  for (var i = 0; i < 4; i++) {
+    let depth = BODY - atKnee(pos);
+    if (depth <= 0.0) { break; }
+    let e = vec2f(0.005, 0.0);
+    let away = vec2f(
+      atKnee(pos + e.xy) - atKnee(pos - e.xy),
+      atKnee(pos + e.yx) - atKnee(pos - e.yx));
+    pos += away / max(length(away), 1e-5) * depth;
+  }
+  playerState.walked += distance(before, pos);
+
+  // Crossed into another cell: move the origin, keep the offset small.
+  let crossed = floor(pos / CELL);
+  playerState.cell += vec2i(crossed);
+  playerState.pos = pos - crossed * CELL;
+  playerState.light = mix(playerState.light, lampPower(playerState.cell), 1.0 - exp(-frame.dt * 25.0));
+}
+
+// ----------------------------------------------- 13. DRAWING (render stages)
+
+// One triangle, large enough to cover the whole screen.
+@vertex
+fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let corner = vec2f(f32((i << 1u) & 2u), f32(i & 2u));  // (0,0) (2,0) (0,2)
+  return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn paint(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+  origin = player.cell;
+
+  // Camera
+  let sway = frame.bob * sin(player.walked * 8.4);       // one cycle per step of 0.75 m
+  let ro = vec3f(player.pos.x, 1.6 + 0.022 * sway, player.pos.y);
+  let yaw = frame.look.x;
+  let pitch = frame.look.y;
+  let forward = vec3f(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch));
+  let right = vec3f(cos(yaw), 0.0, -sin(yaw));
+  let up = cross(forward, right);
+  let uv = (2.0 * pixel.xy - frame.resolution) / frame.resolution.y;
+  let rd = normalize(uv.x * right - uv.y * up + 1.45 * forward);
+
+  let grain = hash(vec3i(vec2i(pixel.xy), i32(frame.time * 24.0)));
+
+  // Scene
+  var color = vec3f(0.0);
+  let hit = raymarch(ro, rd);
+  if (hit.id != NOTHING) {
+    let p = ro + rd * hit.d;
+    let n = normalAt(p, hit.d);
+    color = shade(p, n, -rd, materialAt(hit.id, p, n, hit.d));
+  }
+
+  // The dark swallows whatever is far away.
+  color *= exp(-pow(hit.d * 0.05, 1.6));
+
+  color += hazeAlong(ro, rd, hit.d, grain.y);
+
+  // Tone mapping, gamma, contrast, vignette and film grain. The grain also
+  // hides the bands that 8-bit color shows in dark gradients.
+  color = 1.0 - exp(-color * 2.6);
+  color = pow(color, vec3f(1.0 / 2.2));
+  color = mix(color, color * color * (3.0 - 2.0 * color), 0.45);
+  color *= 1.0 - 0.16 * dot(uv, uv) / (1.0 + 0.4 * dot(uv, uv));
+  color += (grain.x - 0.5) * 0.028;
+  return vec4f(color, 1.0);
+}
+</script>
+
+<!-- ======================================================================
+     PAGE CODE
+     ====================================================================== -->
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const canvas = $('view');
+
+// ---------------------------------------------------------------- 1. SETTINGS
+const WALK_SPEED = 1.9, RUN_SPEED = 4.2;                 // meters per second
+const START = { cell: [54, -24], pos: [2, 2], yaw: 0 };  // looking down a long corridor
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const look = { yaw: START.yaw, pitch: 0 };
+const keys = new Set();
+let inside = false;                                      // false while the intro is showing
+let steady = calm;                                       // true = no flicker
+let muted = false;
+
+// ------------------------------------------------------------------- 2. INPUT
+function enter() {
+  inside = true;
+  $('intro').hidden = true;
+  startHum();
+  // Some embedded views refuse to capture the mouse. Dragging still works there.
+  canvas.requestPointerLock?.()?.catch?.(() => {});
+}
+function leave() {
+  inside = false;
+  keys.clear();
+  hum?.context.suspend();
+  $('intro').hidden = false;
+}
+
+$('enter').addEventListener('click', enter);
+canvas.addEventListener('click', () => {
+  if (document.pointerLockElement !== canvas) enter();
+});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement !== canvas) leave();
+});
+addEventListener('pointermove', (e) => {
+  const dragging = e.target === canvas && (e.buttons & 1);
+  if (document.pointerLockElement !== canvas && !dragging) return;
+  look.yaw = (look.yaw + e.movementX * 0.0022) % (2 * Math.PI);
+  look.pitch = Math.max(-1.4, Math.min(1.4, look.pitch - e.movementY * 0.0022));
+});
+
+addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'Escape' && inside) leave();
+  if (e.code === 'KeyF' && !e.repeat) steady = !steady;
+  if (e.code === 'KeyM' && !e.repeat) muted = !muted;
+  if (inside) keys.add(e.code);
+});
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+// Wanted velocity on XZ, from the keys and the direction the camera faces.
+function walkVelocity() {
+  const down = (code) => (keys.has(code) ? 1 : 0);
+  const ahead = down('KeyW') - down('KeyS'), side = down('KeyD') - down('KeyA');
+  if (!inside || (!ahead && !side)) return [0, 0];
+  const running = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const speed = (running ? RUN_SPEED : WALK_SPEED) / Math.hypot(ahead, side);
+  const sin = Math.sin(look.yaw), cos = Math.cos(look.yaw);
+  return [(ahead * sin + side * cos) * speed, (ahead * cos - side * sin) * speed];
+}
+
+// --------------------------------------------------------------------- 3. HUM
+// Mains hum at twice 60 Hz. It fades with the lamp above the player.
+let hum = null;
+function startHum() {
+  if (!hum) {
+    const context = new AudioContext();
+    const volume = new GainNode(context, { gain: 0 });
+    const soften = new BiquadFilterNode(context, { type: 'lowpass', frequency: 900 });
+    for (const [frequency, gain] of [[120, 0.5], [240.4, 0.25], [359.3, 0.12]]) {
+      const buzz = new OscillatorNode(context, { type: 'sawtooth', frequency });
+      buzz.connect(new GainNode(context, { gain })).connect(soften);
+      buzz.start();
+    }
+    soften.connect(volume).connect(context.destination);
+    hum = { context, volume };
+  }
+  hum.context.resume();
+}
+function setHum(light) {
+  if (!hum) return;
+  const level = muted ? 0 : 0.004 + 0.035 * light;
+  hum.volume.gain.setTargetAtTime(level, hum.context.currentTime, 0.03);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hum?.context.suspend();
+  else if (inside) hum?.context.resume();
+});
+
+// ------------------------------------------------------------------ 4. WEBGPU
+let gpu = null;
+
+function fail(message) {
+  $('intro').hidden = true;
+  $('failure').hidden = false;
+  $('reason').textContent = message;
+}
+
+async function setUp() {
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('This page needs WebGPU. Open it in a current version of Chrome, Edge, Safari or Firefox.');
+  const device = await adapter.requestDevice();
+  device.lost.then((info) => {
+    gpu = null;                                          // ends the frame loop
+    fail(`The graphics device stopped: ${info.message}\nReload the page to start again.`);
+  });
+
+  const context = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  context.configure({ device, format });
+
+  const module = device.createShaderModule({ code: $('shader').textContent });
+  const errors = (await module.getCompilationInfo()).messages.filter((m) => m.type === 'error');
+  if (errors.length) throw new Error(errors.map((m) => `Shader line ${m.lineNum}: ${m.message}`).join('\n'));
+
+  const [painter, walker] = await Promise.all([
+    device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'fullscreen' },
+      fragment: { module, entryPoint: 'paint', targets: [{ format }] },
+    }),
+    device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'walk' } }),
+  ]);
+
+  // Buffer layouts match the structs Frame and Player in the shader.
+  const frameBuffer = device.createBuffer({ size: 40, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const playerBuffer = device.createBuffer({
+    size: 24, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const readBuffer = device.createBuffer({ size: 24, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(playerBuffer, 0, new Int32Array(START.cell));
+  device.queue.writeBuffer(playerBuffer, 8, new Float32Array(START.pos));
+
+  const bind = (pipeline) => device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: frameBuffer } },
+      { binding: 1, resource: { buffer: playerBuffer } },
+    ],
+  });
+  return {
+    device, context, painter, walker, frameBuffer, playerBuffer, readBuffer,
+    painterBinding: bind(painter), walkerBinding: bind(walker),
+  };
+}
+
+// --------------------------------------------------------------- 5. RESOLUTION
+// Ray marching costs the same for every pixel, so the frame time is controlled
+// by the number of pixels. Start low and settle where the GPU keeps up.
+let quality = 0.5;                                       // 1 = every screen pixel
+let gpuTime = 12;                                        // running average, milliseconds
+
+function fitCanvas() {
+  if (gpuTime > 17) { quality = Math.max(0.25, quality * 0.85); gpuTime = 12; }
+  if (gpuTime < 9 && quality < 1) { quality = Math.min(1, quality * 1.15); gpuTime = 12; }
+  const scale = quality * Math.min(devicePixelRatio, 2);
+  const width = Math.max(1, Math.round(canvas.clientWidth * scale));
+  const height = Math.max(1, Math.round(canvas.clientHeight * scale));
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+}
+
+// --------------------------------------------------------------- 6. FRAME LOOP
+let clock = 0, previous = 0, reading = false;
+
+function drawFrame(now) {
+  if (!gpu) return;
+  const { device, context, painter, walker, frameBuffer, playerBuffer, readBuffer } = gpu;
+  // Cap the step so that a stalled frame cannot carry the player through a wall.
+  const dt = Math.min((now - previous) / 1000, 0.05);
+  previous = now;
+  clock += dt;
+  fitCanvas();
+
+  device.queue.writeBuffer(frameBuffer, 0, new Float32Array([
+    canvas.width, canvas.height, clock, dt,
+    look.yaw, look.pitch, ...walkVelocity(),
+    steady ? 1 : 0, calm ? 0 : 1,
+  ]));
+
+  const commands = device.createCommandEncoder();
+
+  // First move the player, then draw what they see.
+  const step = commands.beginComputePass();
+  step.setPipeline(walker);
+  step.setBindGroup(0, gpu.walkerBinding);
+  step.dispatchWorkgroups(1);
+  step.end();
+
+  const picture = commands.beginRenderPass({
+    colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }],
+  });
+  picture.setPipeline(painter);
+  picture.setBindGroup(0, gpu.painterBinding);
+  picture.draw(3);
+  picture.end();
+
+  const readNow = !reading;
+  if (readNow) commands.copyBufferToBuffer(playerBuffer, 0, readBuffer, 0, 24);
+  device.queue.submit([commands.finish()]);
+
+  const submitted = performance.now();
+  device.queue.onSubmittedWorkDone().then(() => {
+    gpuTime += (performance.now() - submitted - gpuTime) * 0.08;
+  }).catch(() => {});
+
+  // Fetch the brightness overhead for the hum, one request at a time.
+  if (readNow) {
+    reading = true;
+    readBuffer.mapAsync(GPUMapMode.READ).then(() => {
+      setHum(new Float32Array(readBuffer.getMappedRange())[5]);
+      readBuffer.unmap();
+      reading = false;
+    }).catch(() => {});                                  // the device was lost
+  }
+  requestAnimationFrame(drawFrame);
+}
+
+setUp().then((ready) => {
+  gpu = ready;
+  requestAnimationFrame((now) => { previous = now; drawFrame(now); });
+}).catch((error) => fail(error.message));
+</script>
+</body>
+</html>
